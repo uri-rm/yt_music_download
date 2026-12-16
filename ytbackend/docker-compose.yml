@@ -1,0 +1,54 @@
+x-app: &app
+  build: .
+  env_file: .env
+  environment:
+    MONGO_URI: mongodb://mongo:27017
+    REDIS_URL: redis://redis:6379/0
+    STORAGE_DIR: /data/storage
+    TMP_DIR: /data/tmp
+  volumes:
+    - media:/data
+  depends_on:
+    - mongo
+    - redis
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *app
+    ports:
+      - "8000:8000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Consume la cola 2 (respaldo a Google Drive)
+  backup-worker:
+    <<: *app
+    command: ["python", "-m", "app.workers.backup_worker"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mongo:
+    image: mongo:7
+    volumes:
+      - mongo_data:/data/db
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # AOF activado: las colas sobreviven a reinicios
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+volumes:
+  media:
+  mongo_data:
+  redis_data:
