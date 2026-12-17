@@ -1,58 +1,70 @@
 # YT Local Backend
 
-Backend personal y local (FastAPI + MongoDB/Beanie + Redis) que recibe una URL de YouTube desde el teléfono,
-descarga el contenido por partes, lo reconstruye con `ffmpeg` y lo entrega al teléfono mediante una cola de
-pendientes, con un respaldo asíncrono e independiente a Google Drive.
+Personal, local backend (FastAPI + MongoDB/Beanie + Redis). It receives a YouTube URL from the phone, downloads
+media in parts, reconstructs it with `ffmpeg`, and delivers it to the phone through a pending-items queue. An
+independent asynchronous worker can also back up files to Google Drive.
 
-> Úsalo solo con contenido que tengas derecho a descargar. Descargar vídeos de YouTube puede incumplir sus
-> Términos de Servicio según el caso.
+> Use only with content you are authorized to download. Depending on the content and circumstances, downloading
+> YouTube videos may violate copyright law or YouTube's Terms of Service.
 
-## Flujo
+## Table of contents
 
+- [Flow](#flow)
+- [Project structure](#project-structure)
+- [Environment variables](#environment-variables)
+- [Google Drive OAuth credentials](#google-drive-oauth-credentials)
+- [Run with Docker](#run-with-docker)
+- [Tests](#tests)
+- [Endpoint examples](#endpoint-examples)
+- [Design decisions and limitations](#design-decisions-and-limitations)
+
+## Flow
+
+```text
+Phone ──POST /downloads {url}──▶ API (202) ──▶ audio + thumbnail (yt-dlp) ──▶ ffmpeg (.mp3)
+                                                                       │
+                                    ┌──────────────────────────────────┴─────────────────────────────────┐
+                                    ▼                                                                    ▼
+             QUEUE 1  ytdl:delivery:{device_id}:*                                QUEUE 2  ytdl:backup:*
+             (pending phone delivery)                                            (Google Drive backup)
+                                    │                                                                    │
+ Phone ──POST /devices/{id}/ready──▶ receives pending items        backup-worker ──▶ Drive
+ Phone ──GET  file_url─────────────▶ downloads the file             (retries with backoff,
+ Phone ──POST /downloads/{id}/ack──▶ DELIVERED (not resent)          dead-letter, Mongo state)
 ```
-Teléfono ──POST /downloads {url}──▶ API (202) ──▶ descarga solo audio + miniatura (yt-dlp) ──▶ ffmpeg (.mp3)
-                                                                    │
-                                    ┌───────────────────────────────┴──────────────────────────────┐
-                                    ▼                                                              ▼
-              COLA 1  ytdl:delivery:{device_id}:*                             COLA 2  ytdl:backup:*
-              (entrega pendiente al teléfono)                                 (respaldo a Google Drive)
-                                    │                                                              │
- Teléfono ──POST /devices/{id}/ready──▶ recibe pendientes                         backup-worker ──▶ Drive
- Teléfono ──GET  file_url─────────────▶ descarga el archivo                       (reintentos con backoff,
- Teléfono ──POST /downloads/{id}/ack──▶ DELIVERED (no se reenvía)                  dead-letter, estado en Mongo)
-```
 
-**Cola 1 – entrega al teléfono.** El backend no puede empujar al teléfono sin un canal de notificaciones, así que
-el modelo es *pull*: al terminar, el archivo se encola siempre en la cola del dispositivo (equivale al caso
-"teléfono no disponible"). Cuando el teléfono se reconecta manda `POST /api/v1/devices/{device_id}/ready`; el backend
-reserva los elementos pendientes (mueve `pending → processing`), los devuelve y el teléfono confirma cada uno con
-`POST /api/v1/downloads/{id}/ack`. Lo que no se confirma vuelve a la cola en el siguiente `ready`; lo confirmado
-queda `DELIVERED` y no se reenvía.
+**Queue 1 — phone delivery.** The backend cannot push to the phone without a notification channel, so it uses a pull
+model: once processing finishes, the file is always enqueued for the device (including when the phone is offline).
+When the phone reconnects, it sends `POST /api/v1/devices/{device_id}/ready`; the backend reserves pending items
+(moves `pending → processing`) and returns them. The phone confirms each item using
+`POST /api/v1/downloads/{id}/ack`. Unconfirmed items are offered again on the next `ready`; confirmed items remain
+`DELIVERED` and are not resent.
 
-**Cola 2 – respaldo a Drive.** Se encola de forma independiente en cuanto el archivo está listo (si
-`ENABLE_DRIVE_BACKUP=true`). El `backup-worker` consume la cola, sube el archivo (subida reanudable por chunks) y
-guarda `drive_file_id` en Mongo. Si falla: reintento con backoff exponencial (`BACKUP_RETRY_BASE_SECONDS * 2^intento`)
-hasta `BACKUP_MAX_ATTEMPTS`; después pasa a `dead` y `backup_status=FAILED`. Un fallo aquí nunca afecta a la entrega
-local. Puedes relanzarlo con `POST /api/v1/downloads/{id}/backup/retry`.
+**Queue 2 — Drive backup.** The file is added to this queue independently as soon as it is ready, if
+`ENABLE_DRIVE_BACKUP=true`. The `backup-worker` consumes the queue, uploads the file (resumable chunked upload), and
+stores `drive_file_id` in MongoDB. Failures are retried with exponential backoff
+(`BACKUP_RETRY_BASE_SECONDS * 2^attempt`) up to `BACKUP_MAX_ATTEMPTS`; after that, the item moves to `dead` and
+`backup_status=FAILED`. A backup failure never affects local delivery. Retry manually with
+`POST /api/v1/downloads/{id}/backup/retry`.
 
-Ambas colas usan el mismo patrón fiable (`app/queues/base.py`): `LMOVE` atómico a una lista `processing`, `ZSET`
-de reintentos y lista `dead`. Redis corre con AOF para que las colas sobrevivan a reinicios.
+Both queues use the same reliable pattern (`app/queues/base.py`): atomic `LMOVE` to a `processing` list, a retry
+`ZSET`, and a `dead` list. Redis runs with AOF enabled so queues survive restarts.
 
-## Estructura
+## Project structure
 
-```
+```text
 app/
-  main.py, container.py, db.py        # app factory, composición de dependencias, init Beanie
+  main.py, container.py, db.py        # app factory, dependency composition, Beanie initialization
   core/        config.py, errors.py
-  domain/      models.py              # entidad Download + enums de estado
-  repositories/ documents.py, downloads.py   # Beanie + interfaz (Protocol) del repositorio
-  services/    downloader.py          # interfaz + yt-dlp (descarga por partes)
-               processor.py           # interfaz + ffmpeg (reconstrucción)
-               download_service.py    # orquestación
-               delivery_service.py    # cola 1
-               backup_service.py      # cola 2 (procesador)
+  domain/      models.py              # Download entity and status enums
+  repositories/ documents.py, downloads.py   # Beanie documents and repository Protocol
+  services/    downloader.py          # interface + yt-dlp (chunked download)
+               processor.py           # interface + ffmpeg (reconstruction)
+               download_service.py    # orchestration
+               delivery_service.py    # queue 1
+               backup_service.py      # queue 2 (processor)
   queues/      base.py, delivery.py, backup.py
-  backup/      drive.py               # interfaz + Google Drive (OAuth2 refresh_token)
+  backup/      drive.py               # interface + Google Drive (OAuth2 refresh token)
   workers/     backup_worker.py
   api/         deps.py, routers/{downloads,devices,health}.py
   schemas/     downloads.py
@@ -60,58 +72,68 @@ scripts/get_refresh_token.py
 tests/
 ```
 
-## Variables de entorno
+## Environment variables
 
-Copia `.env.example` a `.env`.
+Copy `.env.example` to `.env`.
 
-| Variable | Descripción | Defecto |
+| Variable | Description | Default |
 |---|---|---|
-| `API_KEY` | Si se define, exige la cabecera `X-API-Key` en `/api/v1/*` | vacío (sin auth) |
-| `MONGO_URI`, `MONGO_DB` | Conexión a MongoDB | `mongodb://mongo:27017`, `ytdl` |
-| `REDIS_URL` | Conexión a Redis | `redis://redis:6379/0` |
-| `STORAGE_DIR`, `TMP_DIR` | Archivos finales / temporales | `/data/storage`, `/data/tmp` |
-| `MAX_CONCURRENT_DOWNLOADS` | Descargas simultáneas | `2` |
-| `YTDLP_FORMAT` | Selector de formato de yt-dlp | ba[ext=m4a]/ba/b |
-| `AUDIO_BITRATE_KBPS` | Bitrate del MP3 final | `192` |
-| `YTDLP_HTTP_CHUNK_SIZE` | Tamaño de chunk HTTP (bytes) | 10 MiB |
-| `YTDLP_CONCURRENT_FRAGMENTS` | Fragmentos concurrentes | `4` |
-| `DELIVERY_BATCH_SIZE` | Máx. de pendientes por `ready` | `20` |
-| `ENABLE_DRIVE_BACKUP` | Activa cola 2 + worker | `false` |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REFRESH_TOKEN` | Credenciales OAuth2 | — |
-| `GOOGLE_DRIVE_FOLDER_ID` | ID de la carpeta destino (lo que va tras `/folders/` en su URL) | — |
-| `BACKUP_MAX_ATTEMPTS` / `BACKUP_RETRY_BASE_SECONDS` | Reintentos del respaldo | `5` / `30` |
+| `API_KEY` | If set, requires the `X-API-Key` header for `/api/v1/*` | empty (no auth) |
+| `MONGO_URI`, `MONGO_DB` | MongoDB connection | `mongodb://mongo:27017`, `ytdl` |
+| `REDIS_URL` | Redis connection | `redis://redis:6379/0` |
+| `STORAGE_DIR`, `TMP_DIR` | Final and temporary files | `/data/storage`, `/data/tmp` |
+| `MAX_CONCURRENT_DOWNLOADS` | Concurrent downloads | `2` |
+| `YTDLP_FORMAT` | yt-dlp format selector | `ba[ext=m4a]/ba/b` |
+| `AUDIO_BITRATE_KBPS` | Final MP3 bitrate | `192` |
+| `YTDLP_HTTP_CHUNK_SIZE` | HTTP chunk size in bytes | 10 MiB |
+| `YTDLP_CONCURRENT_FRAGMENTS` | Concurrent fragments | `4` |
+| `DELIVERY_BATCH_SIZE` | Maximum pending items per `ready` request | `20` |
+| `ENABLE_DRIVE_BACKUP` | Enables queue 2 and its worker | `false` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REFRESH_TOKEN` | OAuth 2.0 credentials | — |
+| `GOOGLE_DRIVE_FOLDER_ID` | Destination folder ID (the part after `/folders/` in its URL) | — |
+| `BACKUP_MAX_ATTEMPTS` / `BACKUP_RETRY_BASE_SECONDS` | Backup retry settings | `5` / `30` |
 
-## Obtener el `refresh_token` (cuenta personal de Google)
+## Google Drive OAuth credentials
 
-1. En [Google Cloud Console](https://console.cloud.google.com/) crea un proyecto y habilita **Google Drive API**.
-2. *APIs y servicios → Pantalla de consentimiento de OAuth*: tipo **Externo**, agrega tu correo como usuario de prueba.
-3. *Credenciales → Crear credenciales → ID de cliente OAuth* → tipo **Aplicación de escritorio**. Descarga el JSON
-   como `client_secret.json`.
-4. En tu máquina (necesita navegador):
+Drive backup is optional. The detailed walkthrough is also available in the repository's
+[main README](../README.md#4-set-up-google-drive-credentials). In brief:
+
+1. Create or select a project in [Google Cloud Console](https://console.cloud.google.com/) and enable **Google Drive
+   API**.
+2. Configure the OAuth consent screen. For personal use, choose **External** and add your account as a test user.
+3. Create an OAuth client ID of type **Desktop app** and download its JSON file as `client_secret.json`.
+4. On a computer with a browser, from the `ytbackend` directory, install the helper and run:
+
    ```bash
-   pip install google-auth-oauthlib
+   python -m pip install google-auth-oauthlib
    python scripts/get_refresh_token.py client_secret.json
    ```
-   Autoriza con tu cuenta; el script imprime `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` y `GOOGLE_REFRESH_TOKEN`.
-5. Pásalos al `.env`, junto con `GOOGLE_DRIVE_FOLDER_ID` y `ENABLE_DRIVE_BACKUP=true`.
 
-Notas importantes:
-- Mientras la app esté en estado **"Testing"**, Google caduca los refresh tokens a los **7 días**. Para uso personal
-  prolongado, cambia la pantalla de consentimiento a **"En producción"** (verás un aviso de app sin verificar, que
-  puedes aceptar siendo tú el único usuario) y vuelve a generar el token.
-- Se usa el scope completo `drive`. Con `drive.file` Google puede rechazar la subida a una carpeta que la app no
-  creó (error 404), por eso no se usa.
+5. Authorize the Google account that owns the backup. The script prints `GOOGLE_CLIENT_ID`,
+   `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REFRESH_TOKEN`.
+6. Create or choose a Drive folder and copy its ID from the URL after `/folders/`. Set that value as
+   `GOOGLE_DRIVE_FOLDER_ID`.
+7. Add these values to `.env` and set `ENABLE_DRIVE_BACKUP=true`. Recreate the containers so they load the new
+   environment: `docker compose up -d`.
 
-## Levantar con Docker
+The script requests the full `drive` scope because the worker must upload to the selected folder. While an external
+OAuth app is in **Testing**, Google refresh tokens may expire after seven days. For longer-term personal use, review
+the publishing status and move the app to production if appropriate; Google may show an unverified-app warning or
+require verification, especially for public use. Generate a new token after changing OAuth settings.
+
+Treat `client_secret.json` and all OAuth values as passwords. Do not commit or share them. The backend `.gitignore`
+excludes `.env`; keep the downloaded client JSON outside source control as well.
+
+## Run with Docker
 
 ```bash
-cp .env.example .env     # edita API_KEY y, si quieres, las credenciales de Drive
+cp .env.example .env     # edit API_KEY and, optionally, Drive credentials
 docker compose up --build
 ```
 
-Levanta `api` (puerto 8000), `backup-worker`, `mongo` y `redis`. Docs interactivas: http://localhost:8000/docs.
-Si la descarga de YouTube empieza a fallar, actualiza yt-dlp (`docker compose build --no-cache`), ya que YouTube
-cambia con frecuencia.
+This starts `api` (port 8000), `backup-worker`, `mongo`, and `redis`. Interactive API docs:
+http://localhost:8000/docs. If YouTube downloads start failing, update yt-dlp with
+`docker compose build --no-cache`, since YouTube changes frequently.
 
 ## Tests
 
@@ -121,41 +143,42 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-Los tests no necesitan Mongo, Redis, ffmpeg ni Google: usan `fakeredis`, un repositorio en memoria y fakes del
-descargador, el procesador y el servicio de respaldo.
+Tests do not need MongoDB, Redis, ffmpeg, or Google. They use `fakeredis`, an in-memory repository, and fakes for the
+downloader, processor, and backup service.
 
-## Endpoints (ejemplos)
+## Endpoint examples
 
 ```bash
-H='-H X-API-Key:cambia-esto-por-un-secreto-largo'
+H='-H X-API-Key:replace-with-your-secret'
 
-# 1) El teléfono envía el enlace
+# 1) The phone submits a link
 curl -X POST localhost:8000/api/v1/downloads $H -H 'Content-Type: application/json' \
   -d '{"url":"https://youtu.be/dQw4w9WgXcQ","device_id":"pixel-8"}'
 # -> 202 {"id":"3f2a...","status":"PENDING", ...}
 
-# 2) Consultar estado (descarga, entrega y respaldo)
+# 2) Check status (download, delivery, and backup)
 curl localhost:8000/api/v1/downloads/3f2a... $H
 
-# 3) Señal de reconexión: "estoy listo para recibir pendientes"
+# 3) Signal reconnection: "I'm ready to receive pending items"
 curl -X POST localhost:8000/api/v1/devices/pixel-8/ready $H
 # -> {"device_id":"pixel-8","count":1,"items":[{"download_id":"3f2a...","file_url":"/api/v1/downloads/3f2a.../file", ...}]}
 
-# 4) Descargar el archivo
-curl -o video.mp4 localhost:8000/api/v1/downloads/3f2a.../file $H
+# 4) Download the file
+curl -o audio.mp3 localhost:8000/api/v1/downloads/3f2a.../file $H
 
-# 5) Confirmar recepción (no se reenviará)
+# 5) Confirm receipt (it will not be resent)
 curl -X POST localhost:8000/api/v1/downloads/3f2a.../ack $H
 
 # Extras
 curl 'localhost:8000/api/v1/downloads?device_id=pixel-8' $H
-curl -X POST localhost:8000/api/v1/downloads/3f2a.../backup/retry $H   # relanzar respaldo
+curl -X POST localhost:8000/api/v1/downloads/3f2a.../backup/retry $H   # retry backup
 curl localhost:8000/health
 ```
 
-## Decisiones y límites
+## Design decisions and limitations
 
-- La descarga se procesa en la propia API (en segundo plano, con semáforo). Si el contenedor se reinicia, las
-  descargas incompletas se reanudan al arrancar. Si más adelante quieres escalarla, bastaría moverla a un worker.
-- `requeue_processing()` en el arranque del worker asume **un único** worker de respaldo.
-- Al ser un backend local, la seguridad es una API key simple; no lo expongas a Internet sin HTTPS/proxy.
+- Downloads are processed by the API in the background with a semaphore. If the container restarts, incomplete
+  downloads resume on startup. To scale later, the work could be moved to a separate worker.
+- `requeue_processing()` at worker startup assumes there is only **one** backup worker.
+- This is a local backend protected by a simple API key; do not expose it to the Internet without HTTPS and a
+  suitable proxy.
